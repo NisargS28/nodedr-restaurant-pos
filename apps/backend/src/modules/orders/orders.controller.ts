@@ -4,8 +4,10 @@ import {
   ForbiddenException,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   Res,
   ServiceUnavailableException,
@@ -21,6 +23,10 @@ import {
   cancelOrderSchema,
   deleteOrdersSchema,
   mergeOrdersSchema,
+  quickServiceCartSchema,
+  quickServiceCheckoutSchema,
+  quickServiceSubmitSchema,
+  saveQuickServiceHoldSchema,
   refundSchema,
   rejectOrderSchema,
   removeOrderItemSchema,
@@ -28,6 +34,10 @@ import {
   updateOrderSchema,
   type BillPreviewDto,
   type CheckoutDto,
+  type QuickServiceCartDto,
+  type QuickServiceCheckoutDto,
+  type QuickServiceSubmitDto,
+  type SaveQuickServiceHoldDto,
   type RemoveOrderItemDto,
   type UpdateOrderDto,
   type UpdateOrderItemDto,
@@ -230,6 +240,39 @@ export class OrdersController {
     });
   }
 
+  @Auth('orders.create', 'bills.print')
+  @Get('quick-service/holds')
+  async listQuickServiceHolds(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.listQuickServiceHolds(branchId);
+  }
+
+  @Auth('orders.create', 'bills.print')
+  @Get('quick-service/holds/:id')
+  async recallQuickServiceHold(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.recallQuickServiceHold(branchId, id);
+  }
+
+  @Auth('orders.create', 'bills.print')
+  @Put('quick-service/holds')
+  @UsePipes(new ZodValidationPipe(saveQuickServiceHoldSchema))
+  async saveQuickServiceHold(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Body() body: SaveQuickServiceHoldDto,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.saveQuickServiceHold(branchId, body);
+  }
+
   @Auth('orders.create')
   @Get(':id')
   async getOrder(
@@ -251,6 +294,42 @@ export class OrdersController {
   ) {
     await this.branchAccess.assertAccess(user.restaurantId, branchId);
     return this.ordersService.createOrder(branchId, user.id, body as never);
+  }
+
+  @Auth('orders.create', 'bills.print')
+  @Post('quick-service/preview')
+  @UsePipes(new ZodValidationPipe(quickServiceCartSchema))
+  async previewQuickService(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Body() body: QuickServiceCartDto,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.previewQuickService(branchId, body);
+  }
+
+  @Auth('orders.create', 'bills.print')
+  @Post('quick-service/checkout')
+  @UsePipes(new ZodValidationPipe(quickServiceCheckoutSchema))
+  async quickServiceCheckout(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Body() body: QuickServiceCheckoutDto,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.quickServiceCheckout(branchId, user.id, body);
+  }
+
+  @Auth('orders.create', 'bills.print')
+  @Post('quick-service/send')
+  @UsePipes(new ZodValidationPipe(quickServiceSubmitSchema))
+  async sendQuickServiceToKitchen(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Body() body: QuickServiceSubmitDto,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.ordersService.sendQuickServiceToKitchen(branchId, user.id, body);
   }
 
   @Auth('orders.edit')

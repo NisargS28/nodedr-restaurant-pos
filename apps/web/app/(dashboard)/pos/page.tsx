@@ -1,5 +1,7 @@
 "use client";
 
+import type { QuickServiceCartDto } from "@nodedr-restaurant/types";
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, MonitorSmartphone, ShoppingCart } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
@@ -10,17 +12,27 @@ import { CartPanel, type DeliveryDetails, type PosOrderType } from "@/components
 import { cartLineKey, portionText, type CartLine, type Portion } from "@/components/pos/cart-line";
 import { clearDraft, switchTableDraft, type Drafts } from "@/lib/pos-drafts";
 import { CheckoutPanel } from "@/components/pos/checkout-panel";
+import { CustomerPicker } from "@/components/pos/customer-picker";
+import { QuickServicePayment, quickPaymentStorageKey } from "@/components/pos/quick-service-payment";
+import { QuickServiceHolds, quickServiceHoldsKey, type RecalledQuickServiceCart } from "@/components/pos/quick-service-holds";
 import { KitchenProgressWidget } from "@/components/pos/kitchen-progress-widget";
 import { ModifierPickerDialog } from "@/components/pos/modifier-picker-dialog";
 import { PosTablePicker } from "@/components/pos/pos-table-picker";
 import { ProductGrid } from "@/components/pos/product-grid";
 import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { hasPermission, useCurrentUser } from "@/hooks/use-auth";
 import { useBranch } from "@/hooks/use-branch";
 import type { MenuItem } from "@/hooks/use-menu";
 import {
   useAddOrderItems,
   useCreateOrder,
   useOpenOrdersForTable,
+  useSendQuickServiceOrder,
+  type CheckoutResult,
   type CreatedOrder,
   type OpenOrder,
 } from "@/hooks/use-orders";
@@ -28,22 +40,42 @@ import { useFloors, type RestaurantTable } from "@/hooks/use-tables";
 import { ApiError } from "@/lib/api";
 import { formatCurrency } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { playPaymentReceived } from "@/lib/celebrate";
+import { uuid } from "@/lib/uuid";
 
 export default function PosPage() {
   return (
     <Suspense fallback={null}>
-      <PosPageInner />
+      <PosRegister />
     </Suspense>
   );
+}
+
+function PosRegister() {
+  const { branchId } = useBranch();
+  const tableLink = !!useSearchParams().get("tableId");
+  return <PosPageInner key={`${branchId}:${tableLink}`} />;
 }
 
 function PosPageInner() {
   const { branchId, isLoading: branchLoading } = useBranch();
   const { note, clear: clearNote, toast } = useNoteToast();
+  const queryClient = useQueryClient();
   const floorsQuery = useFloors(branchId);
   const floors = floorsQuery.data;
   const tables = floors?.flatMap((f) => f.tables) ?? [];
   const preselectedTableId = useSearchParams().get("tableId") ?? "";
+  const { data: me } = useCurrentUser();
+  const user = me?.user;
+  const canQuickService = hasPermission(user, "orders.create") && hasPermission(user, "bills.print");
+  const [counterMode, setCounterMode] = useState(() => {
+    try {
+      return sessionStorage.getItem("pos.registerMode") === "quick";
+    } catch {
+      return false;
+    }
+  });
+  const quickService = counterMode && !preselectedTableId && canQuickService && !!branchId && !!user;
 
   const [lines, setLines] = useState<CartLine[]>([]);
   const [orderType, setOrderType] = useState<PosOrderType>(preselectedTableId ? "DINE_IN" : "TAKEAWAY");
@@ -64,6 +96,11 @@ function PosPageInner() {
   const [pickerItem, setPickerItem] = useState<MenuItem | null>(null);
   const [activeOrder, setActiveOrder] = useState<CreatedOrder | null>(null);
   const [activeCustomer, setActiveCustomer] = useState<OpenOrder["customer"]>(null);
+  const [quickCustomer, setQuickCustomer] = useState<OpenOrder["customer"]>(null);
+  const [showQuickCustomer, setShowQuickCustomer] = useState(false);
+  const [editingLine, setEditingLine] = useState<CartLine | null>(null);
+  const [quickReceipt, setQuickReceipt] = useState<CheckoutResult | null>(null);
+  const [recalledCart, setRecalledCart] = useState<Pick<RecalledQuickServiceCart, "id" | "revision" | "label"> | null>(null);
   // /pos?tableId=... can change while this page stays mounted.
   const [seenPreselected, setSeenPreselected] = useState(preselectedTableId);
   if (preselectedTableId !== seenPreselected) {
@@ -97,16 +134,17 @@ function PosPageInner() {
 
   const createOrder = useCreateOrder(branchId);
   const addOrderItems = useAddOrderItems(branchId);
+  const sendQuickServiceOrder = useSendQuickServiceOrder(branchId);
   const openBillsQuery = useOpenOrdersForTable(
     branchId,
-    orderType === "DINE_IN" ? tableId || null : null,
+    !quickService && orderType === "DINE_IN" ? tableId || null : null,
   );
   const existingOrders = openBillsQuery.data;
   // A table can carry several open bills; the user picks which one gets the
   // new items (default: the newest). Until the table's bills are loaded we do
   // not know whether this is a new bill or a new round, so submitting waits.
   const checkingTable =
-    orderType === "DINE_IN" && !!tableId && (openBillsQuery.isPending || openBillsQuery.isFetching);
+    !quickService && orderType === "DINE_IN" && !!tableId && (openBillsQuery.isPending || openBillsQuery.isFetching);
   const existingOrder =
     existingOrders?.find((o) => o.id === selectedBillId) ?? existingOrders?.[0];
 
@@ -167,13 +205,11 @@ function PosPageInner() {
 
   const removeLine = (key: string) => setLines((prev) => prev.filter((l) => l.key !== key));
 
-  const handleSubmit = () => {
-    if (checkingTable) return;
-    const sentTableId = tableId;
-    const items = lines.map((l) => ({
+  const items = lines.map((l) => ({
       menuItemId: l.menuItemId,
       quantity: l.quantity,
       modifierIds: l.modifierIds,
+      kitchenNote: l.kitchenNote,
       ...(l.portion
         ? {
             portion: l.portion.kind,
@@ -181,7 +217,31 @@ function PosPageInner() {
             ...(l.portion.kind === "CUSTOM" ? { customLabel: l.portion.customLabel } : {}),
           }
         : {}),
-    }));
+  }));
+  const counterCart: QuickServiceCartDto = {
+    type: orderType === "DINE_IN" ? "DINE_IN" : "TAKEAWAY",
+    items,
+    customerId: quickCustomer?.id,
+    hold: recalledCart ? { id: recalledCart.id, revision: recalledCart.revision } : undefined,
+  };
+
+  const handleSubmit = () => {
+    if (checkingTable || createOrder.isPending || addOrderItems.isPending || sendQuickServiceOrder.isPending) return;
+    const sentTableId = tableId;
+
+    if (quickService && recalledCart) {
+      sendQuickServiceOrder.mutate({ ...counterCart, requestId: recalledCart.id }, {
+        onSuccess: (order) => {
+          void queryClient.invalidateQueries({ queryKey: quickServiceHoldsKey(branchId) });
+          setActiveCustomer(quickCustomer);
+          setActiveOrder(order);
+          setCartOpen(true);
+          toast.success(`Order #${order.orderNumber} sent to kitchen`);
+        },
+        onError: (err) => toast.error(err instanceof ApiError ? err.message : "Could not send held cart"),
+      });
+      return;
+    }
 
     if (existingOrder) {
       addOrderItems.mutate(
@@ -202,7 +262,8 @@ function PosPageInner() {
     createOrder.mutate(
       {
         type: orderType,
-        tableId: orderType === "DINE_IN" ? tableId : undefined,
+        tableId: !quickService && orderType === "DINE_IN" ? tableId : undefined,
+        customerId: quickService ? quickCustomer?.id : undefined,
         ...(orderType === "DELIVERY" ? { delivery } : {}),
         ...(orderType !== "DINE_IN" && scheduledFor
           ? { scheduledFor: new Date(scheduledFor).toISOString() }
@@ -212,7 +273,7 @@ function PosPageInner() {
       {
         onSuccess: (order) => {
           setDrafts((d) => clearDraft(d, sentTableId));
-          setActiveCustomer(null);
+          setActiveCustomer(quickService ? quickCustomer : null);
           setActiveOrder(order);
           setCartOpen(true);
           toast.success(`Order #${order.orderNumber} sent to kitchen`);
@@ -231,6 +292,13 @@ function PosPageInner() {
   };
 
   const resetForNewOrder = () => {
+    if (quickReceipt && branchId && user) {
+      sessionStorage.removeItem(quickPaymentStorageKey(branchId, user.id));
+    }
+    setQuickReceipt(null);
+    setRecalledCart(null);
+    setQuickCustomer(null);
+    setShowQuickCustomer(false);
     setActiveOrder(null);
     setCartOpen(false);
     // The sent cart is gone; other tables' unsent drafts stay.
@@ -240,6 +308,26 @@ function PosPageInner() {
     setActiveCustomer(null);
     setDelivery({ address: "", pincode: "", phone: "" });
     setScheduledFor("");
+  };
+
+  const recallCart = ({ lines: savedLines, id, revision, label, customer, type }: RecalledQuickServiceCart) => {
+    const usedKeys = new Set<string>();
+    setLines(savedLines.map((line) => {
+      const portion = line.portion ? {
+        kind: line.portion,
+        customPrice: line.customPrice,
+        customLabel: line.customLabel,
+      } : undefined;
+      const baseKey = cartLineKey(line.menuItemId, line.modifierIds, portion);
+      const key = line.kitchenNote || usedKeys.has(baseKey) ? uuid() : baseKey;
+      usedKeys.add(key);
+      return { ...line, key, portion };
+    }));
+    setOrderType(type);
+    setQuickCustomer(customer);
+    setShowQuickCustomer(!!customer);
+    setRecalledCart({ id, revision, label });
+    setCartOpen(true);
   };
 
   const handleTablePick = (table: RestaurantTable) => setTableId(table.id);
@@ -253,7 +341,23 @@ function PosPageInner() {
   // mid-flow (tableId set, or viewing/paying an order) skip straight past
   // it, same as arriving here from the Tables page's own "New order" link
   // (?tableId=... pre-fills this and never shows the picker).
-  const showTablePicker = orderType === "DINE_IN" && !tableId && !activeOrder;
+  const showTablePicker = !quickService && orderType === "DINE_IN" && !tableId && !activeOrder;
+
+  const setMode = (quick: boolean) => {
+    setCounterMode(quick);
+    setOrderType("TAKEAWAY");
+    setTableIdRaw("");
+    setSelectedBillId(null);
+    setDelivery({ address: "", pincode: "", phone: "" });
+    setScheduledFor("");
+    setQuickCustomer(null);
+    setShowQuickCustomer(false);
+    try {
+      sessionStorage.setItem("pos.registerMode", quick ? "quick" : "standard");
+    } catch {
+      // A cashier can still select a mode for this visit.
+    }
+  };
 
   return (
     <div className="flex h-[calc(100dvh-10rem)] flex-col gap-4 lg:h-[calc(100dvh-8rem)]">
@@ -262,6 +366,24 @@ function PosPageInner() {
         <div className="min-w-0 flex-1">
           <KitchenProgressWidget branchId={branchId} />
         </div>
+        {canQuickService && !preselectedTableId && (
+          <div role="group" aria-label="Register mode" className="flex flex-wrap gap-1">
+            {([false, true] as const).map((quick) => (
+              <Button
+                key={String(quick)}
+                size="sm"
+                variant={quick === quickService ? "secondary" : "ghost"}
+                aria-pressed={quick === quickService}
+                disabled={quick !== quickService && (
+                  !!activeOrder || !!recalledCart || lines.length > 0 || Object.keys(drafts).length > 0
+                )}
+                onClick={() => quick !== quickService && setMode(quick)}
+              >
+                {quick ? "Quick Service" : "Table Service"}
+              </Button>
+            ))}
+          </div>
+        )}
         <a
           href="/customer-display"
           target="_blank"
@@ -314,6 +436,7 @@ function PosPageInner() {
                 order={activeOrder}
                 branchId={branchId}
                 initialCustomer={activeCustomer}
+                paidCheckout={quickReceipt ?? undefined}
                 onDone={resetForNewOrder}
               />
             ) : (
@@ -340,13 +463,52 @@ function PosPageInner() {
                 scheduledFor={scheduledFor}
                 onScheduledForChange={setScheduledFor}
                 branchId={branchId}
+                quickService={quickService && branchId && user ? {
+                  holdControls: (
+                    <QuickServiceHolds
+                      branchId={branchId}
+                      cart={counterCart}
+                      recalled={recalledCart}
+                      disabled={createOrder.isPending || sendQuickServiceOrder.isPending}
+                      onHeld={() => {
+                        resetForNewOrder();
+                        toast.success("Cart held");
+                      }}
+                      onRecall={recallCart}
+                      onCloseCart={resetForNewOrder}
+                    />
+                  ),
+                  customer: showQuickCustomer
+                    ? <CustomerPicker branchId={branchId} customer={quickCustomer} onSelect={setQuickCustomer} />
+                    : <Button variant="outline" onClick={() => setShowQuickCustomer(true)}>Customer</Button>,
+                  onEditLine: setEditingLine,
+                  payment: (
+                    <QuickServicePayment
+                      branchId={branchId}
+                      userId={user.id}
+                      cart={counterCart}
+                      fullCheckoutPending={createOrder.isPending || sendQuickServiceOrder.isPending}
+                      onFullCheckout={handleSubmit}
+                      onPaid={(result, method) => {
+                        if (recalledCart) {
+                          void queryClient.invalidateQueries({ queryKey: quickServiceHoldsKey(branchId) });
+                        }
+                        setQuickReceipt(result);
+                        setActiveOrder(result);
+                        setCartOpen(true);
+                        publishDisplay({ kind: "paid", total: Number(result.totalAmount), method });
+                        playPaymentReceived(formatCurrency(result.totalAmount));
+                      }}
+                    />
+                  ),
+                } : undefined}
               />
             )}
           </Card>
         </div>
       )}
 
-      {!showTablePicker && !cartOpen && (lines.length > 0 || activeOrder || existingOrder) && (
+      {!showTablePicker && !cartOpen && (lines.length > 0 || activeOrder || existingOrder || quickService) && (
         <button
           type="button"
           onClick={() => setCartOpen(true)}
@@ -359,7 +521,9 @@ function PosPageInner() {
               ? `Order #${activeOrder.orderNumber} — pay`
               : lines.length > 0
                 ? `View cart · ${lines.reduce((n, l) => n + l.quantity, 0)} items`
-                : `Open bill #${existingOrder?.orderNumber} — view`}
+                : existingOrder
+                  ? `Open bill #${existingOrder.orderNumber} — view`
+                  : "View cart"}
           </span>
           {!activeOrder && lines.length > 0 && (
             <span className="text-sm font-semibold tabular-nums">
@@ -376,6 +540,28 @@ function PosPageInner() {
         onConfirm={handleModifierConfirm}
         allowCustom
       />
+      <Dialog open={!!editingLine} onOpenChange={(open) => !open && setEditingLine(null)}>
+        {editingLine && (
+          <DialogContent>
+            <DialogTitle>{editingLine.name}</DialogTitle>
+            <form className="grid gap-3" onSubmit={(event) => {
+              event.preventDefault();
+              const kitchenNote = String(new FormData(event.currentTarget).get("kitchenNote") ?? "").trim();
+              if (kitchenNote !== (editingLine.kitchenNote ?? "")) {
+                const key = uuid();
+                setLines((prev) => prev.map((line) =>
+                  line.key === editingLine.key ? { ...line, key, kitchenNote: kitchenNote || undefined } : line,
+                ));
+              }
+              setEditingLine(null);
+            }}>
+              <Label htmlFor="quick-prep-note">Preparation notes</Label>
+              <Textarea id="quick-prep-note" name="kitchenNote" defaultValue={editingLine.kitchenNote} maxLength={300} />
+              <Button type="submit">Save notes</Button>
+            </form>
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   );
 }

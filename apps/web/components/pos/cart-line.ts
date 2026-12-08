@@ -6,6 +6,7 @@ export interface CartLine {
   quantity: number;
   modifierIds: string[];
   modifierLabel?: string;
+  kitchenNote?: string;
   portion?: Portion;
 }
 

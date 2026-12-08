@@ -7,14 +7,20 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
 import {
   canTransitionKot,
   KOT_STARTED_STATUSES,
+  quickServiceHeldLinesSchema,
   type BillPreviewDto,
   type CartItemDto,
   type CheckoutDto,
   type CreateOrderDto,
+  type QuickServiceCartDto,
+  type QuickServiceCheckoutDto,
+  type QuickServiceSubmitDto,
+  type SaveQuickServiceHoldDto,
   type RefundDto,
   type SessionUser,
   type UpdateOrderDto,
@@ -58,6 +64,11 @@ const KOT_FORWARD_STATUSES = [
   'SERVED',
 ] as const;
 
+interface OrderTransaction {
+  client: Prisma.TransactionClient;
+  afterCommit: (() => Promise<void>)[];
+}
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -83,8 +94,8 @@ export class OrdersService {
     });
   }
 
-  async getOrder(branchId: string, id: string) {
-    const order = await this.prisma.order.findFirst({
+  async getOrder(branchId: string, id: string, client: Prisma.TransactionClient = this.prisma) {
+    const order = await client.order.findFirst({
       where: { id, branchId },
       include: {
         table: true,
@@ -164,12 +175,280 @@ export class OrdersService {
     return branch?.taxMode ?? 'INCLUSIVE';
   }
 
+  private async priceCart(
+    branchId: string,
+    items: CartItemDto[],
+    channel: 'STAFF' | 'ONLINE',
+    adjust?: OnlinePriceAdjust | null,
+    quickService = false,
+  ) {
+    const menuItemIds = [...new Set(items.map((i) => i.menuItemId))];
+    if (channel === 'ONLINE')
+      await this.assertOrderableOnWebsite(branchId, menuItemIds);
+    const menuItems = await this.prisma.menuItem.findMany({
+      where: { id: { in: menuItemIds }, branchId },
+    });
+    if (menuItems.length !== menuItemIds.length) {
+      throw new BadRequestException(
+        'One or more menu items are invalid for this branch',
+      );
+    }
+
+    if (quickService && menuItems.some((item) => !item.isActive)) {
+      throw new BadRequestException('An item is no longer available. Update the cart and try again.');
+    }
+    const menuItemById = new Map(
+      menuItems.map((m) => [
+        m.id,
+        adjust
+          ? {
+              ...m,
+              price: new Prisma.Decimal(
+                adjustOnlinePrice(Number(m.price), adjust),
+              ),
+              halfPrice:
+                m.halfPrice == null
+                  ? null
+                  : new Prisma.Decimal(
+                      adjustOnlinePrice(Number(m.halfPrice), adjust),
+                    ),
+            }
+          : m,
+      ]),
+    );
+    const taxMode = await this.getBranchTaxMode(branchId);
+
+    const modifierIds = [...new Set(items.flatMap((i) => i.modifierIds))];
+    const modifiers = await this.prisma.modifier.findMany({
+      where: { id: { in: modifierIds } },
+    });
+    const modifierById = new Map(modifiers.map((m) => [m.id, m]));
+    if (modifiers.length !== modifierIds.length) {
+      throw new BadRequestException('One or more modifiers are invalid');
+    }
+    await this.validateModifierSelections(
+      branchId,
+      items,
+      channel === 'ONLINE',
+    );
+
+    return items.map((cartItem) =>
+      this.buildLine(
+        cartItem,
+        menuItemById,
+        modifierById,
+        taxMode,
+        channel !== 'ONLINE',
+      ),
+    );
+  }
+
+  async previewQuickService(branchId: string, dto: QuickServiceCartDto) {
+    if (dto.hold) {
+      const saved = await this.prisma.quickServiceHold.findFirst({
+        where: { branchId, id: dto.hold.id, revision: dto.hold.revision },
+        select: { id: true },
+      });
+      if (!saved) throw this.holdChanged();
+    }
+    const inputs = await this.priceCart(branchId, dto.items, 'STAFF', null, true);
+    const subtotal = computeOrderTotals(inputs.map((line) => line.priced)).subtotal;
+    const auto = await this.marketing.resolveCheckoutDiscount(branchId, subtotal, undefined);
+    return computeBill({
+      lines: inputs.map((line) => priceLine({
+        quantity: line.cartItem.quantity,
+        unitPriceInclusive: line.priced.lineTotal / line.cartItem.quantity,
+        taxRatePercent: line.menuItem.taxRatePercent,
+      })),
+      autoDiscount: auto.amount,
+    });
+  }
+
+  private holdChanged() {
+    return new ConflictException('This held cart has changed or was completed. Close it and check Recall.');
+  }
+
+  async listQuickServiceHolds(branchId: string) {
+    const holds = await this.prisma.quickServiceHold.findMany({
+      where: { branchId },
+      orderBy: { updatedAt: 'desc' },
+      select: { id: true, revision: true, label: true, type: true, updatedAt: true, lines: true },
+    });
+    return holds.map(({ lines, ...hold }) => {
+      const items = quickServiceHeldLinesSchema.parse(lines);
+      return {
+        ...hold,
+        itemCount: items.reduce((total, line) => total + line.quantity, 0),
+        subtotal: round2(items.reduce((total, line) => total + line.quantity * line.unitPrice, 0)),
+      };
+    });
+  }
+
+  async recallQuickServiceHold(branchId: string, id: string) {
+    const hold = await this.prisma.quickServiceHold.findUnique({
+      where: { branchId_id: { branchId, id } },
+      select: { id: true, revision: true, label: true, type: true, lines: true, customer: true },
+    });
+    if (!hold) throw new NotFoundException('Held cart is no longer available');
+    return { ...hold, lines: quickServiceHeldLinesSchema.parse(hold.lines) };
+  }
+
+  async saveQuickServiceHold(branchId: string, dto: SaveQuickServiceHoldDto) {
+    const { id, revision, saveId } = dto;
+    const key = { branchId_id: { branchId, id } };
+    const select = { id: true, revision: true, saveId: true } as const;
+    const saved = await this.prisma.quickServiceHold.findUnique({ where: key, select });
+    if (saved?.saveId === saveId) return { id, revision: saved.revision };
+    if ((saved?.revision ?? 0) !== revision) throw this.holdChanged();
+
+    // Capture readable lines for Recall, even if a menu item is later removed.
+    // The bill is always repriced from the live catalog before payment.
+    const inputs = await this.priceCart(branchId, dto.items, 'STAFF');
+    if (dto.customerId) {
+      const customer = await this.prisma.customer.findFirst({
+        where: { id: dto.customerId, branchId },
+        select: { id: true },
+      });
+      if (!customer) throw new BadRequestException('Customer is invalid for this branch');
+    }
+    const data = {
+      customerId: dto.customerId ?? null,
+      type: dto.type,
+      label: dto.label || null,
+      lines: inputs.map((line) => ({
+        ...line.cartItem,
+        name: line.menuItem.name,
+        unitPrice: line.priced.lineTotal / line.cartItem.quantity,
+        modifierLabel: line.selectedModifiers.map((modifier) => modifier.name).join(', '),
+      })),
+      saveId,
+    };
+
+    try {
+      const written = revision === 0
+        ? await this.prisma.quickServiceHold.create({ data: { ...data, branchId, id }, select })
+        : await this.prisma.quickServiceHold.update({
+            where: { ...key, revision },
+            data: { ...data, revision: { increment: 1 } },
+            select,
+          });
+      return { id, revision: written.revision };
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) ||
+          !['P2002', 'P2025'].includes(error.code)) throw error;
+      const latest = await this.prisma.quickServiceHold.findUnique({ where: key, select });
+      if (latest?.saveId === saveId) return { id, revision: latest.revision };
+      throw this.holdChanged();
+    }
+  }
+
+  async quickServiceCheckout(branchId: string, userId: string, dto: QuickServiceCheckoutDto) {
+    const payments: CheckoutDto['payments'] = dto.totalDue > 0 ? [{
+      method: dto.method,
+      amount: dto.totalDue,
+      tendered: dto.method === 'CASH' ? dto.cashReceived : undefined,
+      reference: dto.reference,
+    }] : [];
+    return this.submitQuickServiceOrder(
+      branchId,
+      userId,
+      dto,
+      `quick-service:${dto.requestId}`,
+      (order, transaction) => this.checkout(branchId, order.id, userId, {
+        payments, requestId: dto.requestId,
+      }, false, transaction, dto.totalDue),
+      (id) => this.checkoutResult(branchId, id),
+    );
+  }
+
+  async sendQuickServiceToKitchen(branchId: string, userId: string, dto: QuickServiceSubmitDto) {
+    return this.submitQuickServiceOrder(
+      branchId,
+      userId,
+      dto,
+      `quick-service-send:${dto.requestId}`,
+      async (order) => order,
+      (id) => this.getOrder(branchId, id),
+    );
+  }
+
+  private async submitQuickServiceOrder<T>(
+    branchId: string,
+    userId: string,
+    dto: QuickServiceSubmitDto,
+    clientRequestId: string,
+    finish: (order: Awaited<ReturnType<OrdersService['getOrder']>>, tx: OrderTransaction) => Promise<T>,
+    readResult: (id: string) => Promise<T>,
+  ) {
+    const clientRequestHash = createHash('sha256').update(JSON.stringify(dto)).digest('hex');
+    const replay = async () => {
+      const existing = await this.prisma.order.findUnique({
+        where: { branchId_clientRequestId: { branchId, clientRequestId } },
+        select: { id: true, createdById: true, clientRequestHash: true },
+      });
+      if (!existing) return null;
+      if (existing.createdById !== userId || existing.clientRequestHash !== clientRequestHash) {
+        throw new ConflictException('This request reference was used for a different sale.');
+      }
+      return readResult(existing.id);
+    };
+
+    const prior = await replay();
+    if (prior) return prior;
+
+    // Consume a held cart in the same transaction as the order and any payment.
+    // A rejected or interrupted transaction leaves the draft available.
+    // Retry a concurrent daily order-number collision with a fresh sequence.
+    for (let attempt = 0; ; attempt++) {
+      const afterCommit: OrderTransaction['afterCommit'] = [];
+      try {
+        const result = await this.prisma.$transaction(async (client) => {
+          const transaction = { client, afterCommit };
+          if (dto.hold) {
+            const consumed = await client.quickServiceHold.deleteMany({
+              where: { branchId, id: dto.hold.id, revision: dto.hold.revision },
+            });
+            if (consumed.count !== 1) throw this.holdChanged();
+          }
+          const order = await this.createOrder(branchId, userId, dto, {
+            clientRequestId, clientRequestHash, transaction,
+          });
+          return finish(order, transaction);
+        }, { timeout: 15_000 });
+
+        for (const publish of afterCommit) {
+          try {
+            await publish();
+          } catch (error) {
+            this.logger.error(`Could not publish Quick Service request ${dto.requestId}`, error);
+          }
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof ConflictException) {
+          // A concurrent retry may find that the first request consumed the
+          // hold. Return its committed order when the request IDs match.
+          const committed = await replay();
+          if (committed) return committed;
+        }
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+          throw error;
+        }
+        const committed = await replay();
+        if (committed) return committed;
+        const target = error.meta?.target;
+        if (attempt >= 2 || !Array.isArray(target) || !target.includes('orderNumber')) throw error;
+      }
+    }
+  }
+
   async createOrder(
     branchId: string,
     userId: string,
     dto: CreateOrderDto,
     options: {
       channel?: 'STAFF' | 'ONLINE';
+      transaction?: OrderTransaction;
       requireAcceptance?: boolean;
       clientRequestId?: string;
       integrationKeyId?: string;
@@ -200,53 +479,6 @@ export class OrdersService {
       });
       acceptance = branch?.autoConfirmOrders ? 'ACCEPTED' : 'PENDING';
     }
-    const menuItemIds = [...new Set(dto.items.map((i) => i.menuItemId))];
-    if (channel === 'ONLINE')
-      await this.assertOrderableOnWebsite(branchId, menuItemIds);
-    const menuItems = await this.prisma.menuItem.findMany({
-      where: { id: { in: menuItemIds }, branchId },
-    });
-    if (menuItems.length !== menuItemIds.length) {
-      throw new BadRequestException(
-        'One or more menu items are invalid for this branch',
-      );
-    }
-    const adjust = options.priceAdjust ?? null;
-    const menuItemById = new Map(
-      menuItems.map((m) => [
-        m.id,
-        adjust
-          ? {
-              ...m,
-              price: new Prisma.Decimal(
-                adjustOnlinePrice(Number(m.price), adjust),
-              ),
-              halfPrice:
-                m.halfPrice == null
-                  ? null
-                  : new Prisma.Decimal(
-                      adjustOnlinePrice(Number(m.halfPrice), adjust),
-                    ),
-            }
-          : m,
-      ]),
-    );
-    const taxMode = await this.getBranchTaxMode(branchId);
-
-    const modifierIds = [...new Set(dto.items.flatMap((i) => i.modifierIds))];
-    const modifiers = await this.prisma.modifier.findMany({
-      where: { id: { in: modifierIds } },
-    });
-    const modifierById = new Map(modifiers.map((m) => [m.id, m]));
-    if (modifiers.length !== modifierIds.length) {
-      throw new BadRequestException('One or more modifiers are invalid');
-    }
-    await this.validateModifierSelections(
-      branchId,
-      dto.items,
-      channel === 'ONLINE',
-    );
-
     // A client-supplied tableId/customerId that belongs to a different
     // branch/restaurant must never be trusted directly: without this check,
     // the order below would create a real FK link to another tenant's
@@ -272,15 +504,7 @@ export class OrdersService {
       }
     }
 
-    const lineInputs = dto.items.map((cartItem) =>
-      this.buildLine(
-        cartItem,
-        menuItemById,
-        modifierById,
-        taxMode,
-        channel !== 'ONLINE',
-      ),
-    );
+    const lineInputs = await this.priceCart(branchId, dto.items, channel, options.priceAdjust, !!options.transaction);
     const totals = computeOrderTotals(lineInputs.map((l) => l.priced));
     if (options.minOrderAmount && totals.subtotal < options.minOrderAmount) {
       throw new BadRequestException(
@@ -363,7 +587,7 @@ export class OrdersService {
 
     const orderNumber = await this.nextOrderNumber(branchId);
 
-    const order = await this.prisma.$transaction(async (tx) => {
+    const writeOrder = async (tx: Prisma.TransactionClient) => {
       const created = await tx.order.create({
         data: {
           branchId,
@@ -441,22 +665,28 @@ export class OrdersService {
         !this.isDeferred(scheduledFor) &&
         !options.historical
       ) {
-        await this.generateKots(tx, created.id, branchId, created.items);
+        await this.generateKots(tx, created.id, branchId, created.items, options.transaction?.afterCommit);
       }
 
       return created;
-    });
+    };
+    const tx = options.transaction;
+    const order = tx ? await writeOrder(tx.client) : await this.prisma.$transaction(writeOrder);
+    const full = await this.getOrder(branchId, order.id, tx?.client);
+    if (options.historical) return full;
 
-    if (options.historical) return this.getOrder(branchId, order.id);
+    const publish = () => this.publishOrderCreated(branchId, full);
+    if (tx) tx.afterCommit.push(publish);
+    else await publish();
+    return full;
+  }
 
-    // `acceptance` rides along so a kitchen screen can sound the alert for an
-    // order that is waiting on a yes/no (it has no ticket to announce yet).
-    this.realtime.emitToBranch(branchId, 'order.created', {
-      id: order.id,
-      acceptance,
-    });
-
-    const full = await this.getOrder(branchId, order.id);
+  private async publishOrderCreated(
+    branchId: string,
+    full: Awaited<ReturnType<OrdersService['getOrder']>>,
+  ) {
+    const { acceptance, channel } = full;
+    this.realtime.emitToBranch(branchId, 'order.created', { id: full.id, acceptance });
 
     // "New order" is targeted by permission, not a hardcoded role — any
     // custom role holding kds.manage (the same key that gates the KDS
@@ -503,7 +733,6 @@ export class OrdersService {
       scheduledFor: full.scheduledFor,
     });
 
-    return full;
   }
 
   async addItems(
@@ -1504,8 +1733,11 @@ export class OrdersService {
     userId: string,
     dto: CheckoutDto,
     mayExceedDiscountCap = false,
+    transaction?: OrderTransaction,
+    expectedTotal?: number,
   ) {
-    const order = await this.prisma.order.findFirst({
+    const client = transaction?.client ?? this.prisma;
+    const order = await client.order.findFirst({
       where: { id: orderId, branchId },
       include: { items: true, customer: true, payments: true },
     });
@@ -1554,6 +1786,12 @@ export class OrdersService {
       dto,
       effectiveCustomerId,
     );
+    if (expectedTotal !== undefined && round2(expectedTotal) !== bill.totalDue) {
+      throw new ConflictException({
+        code: 'QUICK_SERVICE_TOTAL_CHANGED',
+        message: 'The total changed. Review the updated amount before recording payment.',
+      });
+    }
     const balance = round2(bill.totalDue - paid);
     const entry = manualDiscountEntry(
       dto.discountPercent ?? 0,
@@ -1575,212 +1813,215 @@ export class OrdersService {
     let stockSkipped: { menuItemId: string; name: string; reason: string }[] =
       [];
     let settlement!: ReturnType<typeof settlePayments>;
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        let actualPointsRedeemed = order.loyaltyPointsRedeemed;
-        let loyaltyDiscountAmount = Number(order.loyaltyDiscountAmount);
+    const writePayment = async (tx: Prisma.TransactionClient) => {
+      let actualPointsRedeemed = order.loyaltyPointsRedeemed;
+      let loyaltyDiscountAmount = Number(order.loyaltyDiscountAmount);
 
-        if (!locked) {
-          loyaltyDiscountAmount = 0;
-          actualPointsRedeemed = 0;
-          if (auto.couponId) {
-            await this.marketing.redeemCoupon(tx, auto.couponId);
-          }
-          if (pointsToRedeem > 0 && effectiveCustomerId) {
-            const customer = await tx.customer.findUniqueOrThrow({
-              where: { id: effectiveCustomerId },
-            });
-            if (customer.loyaltyPoints < pointsToRedeem) {
-              throw new BadRequestException(
-                `Customer only has ${customer.loyaltyPoints} loyalty points available`,
-              );
-            }
-            actualPointsRedeemed = pointsToRedeem;
-            loyaltyDiscountAmount = bill.loyaltyDiscountAmount;
-            // Guarded atomic decrement, not a read-then-write `set`: two
-            // concurrent checkouts redeeming points for the same customer
-            // could otherwise both read the same stale balance and one
-            // redemption would be silently lost. The `loyaltyPoints: { gte }`
-            // guard only lets the update through if the balance is still
-            // sufficient at update time.
-            const redeemResult = await tx.customer.updateMany({
-              where: {
-                id: effectiveCustomerId,
-                loyaltyPoints: { gte: pointsToRedeem },
-              },
-              data: { loyaltyPoints: { decrement: pointsToRedeem } },
-            });
-            if (redeemResult.count === 0) {
-              throw new BadRequestException(
-                'Customer loyalty balance changed — please retry checkout',
-              );
-            }
-            await this.referrals.recordOrderPoints(tx, {
-              branchId,
-              customerId: effectiveCustomerId,
-              orderId,
-              earned: 0,
-              redeemed: pointsToRedeem,
-            });
-          }
+      if (!locked) {
+        loyaltyDiscountAmount = 0;
+        actualPointsRedeemed = 0;
+        if (auto.couponId) {
+          await this.marketing.redeemCoupon(tx, auto.couponId);
         }
-
-        const manualTotal = round2(
-          dto.payments.reduce((sum, p) => sum + p.amount, 0),
-        );
-        let giftCardApplied = 0;
-        if (dto.giftCardCode) {
-          const remainingAfterManual = round2(balance - manualTotal);
-          if (remainingAfterManual > 0) {
-            const result = await this.giftCards.debit(
-              tx,
-              branchId,
-              dto.giftCardCode,
-              remainingAfterManual,
+        if (pointsToRedeem > 0 && effectiveCustomerId) {
+          const customer = await tx.customer.findUniqueOrThrow({
+            where: { id: effectiveCustomerId },
+          });
+          if (customer.loyaltyPoints < pointsToRedeem) {
+            throw new BadRequestException(
+              `Customer only has ${customer.loyaltyPoints} loyalty points available`,
             );
-            giftCardApplied = result.amountApplied;
-            await tx.giftCardRedemption.create({
-              data: {
-                giftCardId: result.giftCardId,
-                orderId,
-                amount: giftCardApplied,
-              },
-            });
           }
-        }
-
-        settlement = settlePayments({
-          balance,
-          payments: dto.payments,
-          giftCardApplied,
-          allowPartial: dto.allowPartial,
-        });
-
-        const paymentRows = settlement.payments.map((p, i) => ({
-          method: p.method as never,
-          amount: p.amount,
-          tendered: p.tendered,
-          changeGiven: p.changeGiven,
-          reference: p.reference,
-          createdById: userId,
-          clientRequestId: i === 0 ? (dto.requestId ?? null) : null,
-        }));
-        if (giftCardApplied > 0) {
-          paymentRows.push({
-            method: 'GIFT_CARD' as never,
-            amount: giftCardApplied,
-            tendered: null,
-            changeGiven: null,
-            reference: dto.giftCardCode,
-            createdById: userId,
-            clientRequestId:
-              paymentRows.length === 0 ? (dto.requestId ?? null) : null,
+          actualPointsRedeemed = pointsToRedeem;
+          loyaltyDiscountAmount = bill.loyaltyDiscountAmount;
+          // Guarded atomic decrement, not a read-then-write `set`: two
+          // concurrent checkouts redeeming points for the same customer
+          // could otherwise both read the same stale balance and one
+          // redemption would be silently lost. The `loyaltyPoints: { gte }`
+          // guard only lets the update through if the balance is still
+          // sufficient at update time.
+          const redeemResult = await tx.customer.updateMany({
+            where: {
+              id: effectiveCustomerId,
+              loyaltyPoints: { gte: pointsToRedeem },
+            },
+            data: { loyaltyPoints: { decrement: pointsToRedeem } },
           });
-        }
-
-        // The bill's figures are fixed by the first payment, whether or not
-        // it settles the bill.
-        const lockedFigures = locked
-          ? {}
-          : {
-              ...(effectiveCustomerId && !order.customerId
-                ? { customerId: effectiveCustomerId }
-                : {}),
-              discountAmount: bill.discountAmount,
-              discountType: entry?.type ?? null,
-              discountValue: entry?.value ?? null,
-              discountReason: entry
-                ? (dto.discountReason?.trim() ?? null)
-                : null,
-              taxAmount: bill.taxAmount,
-              couponCode: auto.couponCode ?? null,
-              promotionName: auto.promotionName ?? null,
-              loyaltyPointsRedeemed: actualPointsRedeemed,
-              loyaltyDiscountAmount,
-              tipAmount: bill.tipAmount,
-              totalAmount: bill.totalDue,
-            };
-
-        if (!settlement.fullyPaid) {
-          await tx.order.update({
-            where: { id: orderId, status: 'OPEN' },
-            data: { ...lockedFigures, payments: { create: paymentRows } },
-          });
-          return;
-        }
-
-        // Stock moves exactly once, in this same transaction as the
-        // OPEN->PAID update below (a losing concurrent checkout rolls its
-        // deduction back). Shortages never block the sale; unmapped tracked
-        // items are reported after commit instead of being skipped silently.
-        const deduction = await this.inventory.deductForOrder(
-          tx,
-          branchId,
-          userId,
-          orderId,
-          order.items.map((item) => ({
-            menuItemId: item.menuItemId,
-            quantity: item.quantity,
-          })),
-        );
-        stockSkipped = deduction.skipped;
-
-        await this.releaseTableIfIdle(tx, order.tableId, orderId);
-
-        // Loyalty earn on net spend (excluding tip), only once the sale is
-        // actually paid — an atomic increment (race-free by construction, no
-        // read-then-write window) rather than a computed `set`.
-        if (effectiveCustomerId) {
-          const netSpend = round2(
-            bill.subtotal - bill.discountAmount - loyaltyDiscountAmount,
-          );
-          const pointsEarned = Math.floor(netSpend / loyaltyEarnPerCurrency);
-          if (pointsEarned > 0) {
-            await tx.customer.update({
-              where: { id: effectiveCustomerId },
-              data: { loyaltyPoints: { increment: pointsEarned } },
-            });
-            await this.referrals.recordOrderPoints(tx, {
-              branchId,
-              customerId: effectiveCustomerId,
-              orderId,
-              earned: pointsEarned,
-              redeemed: 0,
-            });
+          if (redeemResult.count === 0) {
+            throw new BadRequestException(
+              'Customer loyalty balance changed — please retry checkout',
+            );
           }
-          // First paid purchase of a referred customer: pays both sides, once.
-          await this.referrals.onOrderPaid(tx, {
-            id: orderId,
+          await this.referrals.recordOrderPoints(tx, {
             branchId,
             customerId: effectiveCustomerId,
-            totalAmount: bill.totalDue,
-            foodValue: bill.subtotal,
+            orderId,
+            earned: 0,
+            redeemed: pointsToRedeem,
           });
         }
+      }
 
-        // `status: 'OPEN'` in the where clause is the actual concurrency
-        // guard: the initial status check above ran outside this
-        // transaction, so two simultaneous checkout requests for the same
-        // order could otherwise both pass it and both reach here, producing
-        // two payment rows, a double inventory deduction and double loyalty
-        // points. This update only succeeds if the row is still OPEN at
-        // commit time; Prisma throws P2025 (caught below) for the loser, and
-        // the whole transaction — including the gift card debit and loyalty
-        // changes already applied above — rolls back with it.
+      const manualTotal = round2(
+        dto.payments.reduce((sum, p) => sum + p.amount, 0),
+      );
+      let giftCardApplied = 0;
+      if (dto.giftCardCode) {
+        const remainingAfterManual = round2(balance - manualTotal);
+        if (remainingAfterManual > 0) {
+          const result = await this.giftCards.debit(
+            tx,
+            branchId,
+            dto.giftCardCode,
+            remainingAfterManual,
+          );
+          giftCardApplied = result.amountApplied;
+          await tx.giftCardRedemption.create({
+            data: {
+              giftCardId: result.giftCardId,
+              orderId,
+              amount: giftCardApplied,
+            },
+          });
+        }
+      }
+
+      settlement = settlePayments({
+        balance,
+        payments: dto.payments,
+        giftCardApplied,
+        allowPartial: dto.allowPartial,
+      });
+
+      const paymentRows = settlement.payments.map((p, i) => ({
+        method: p.method as never,
+        amount: p.amount,
+        tendered: p.tendered,
+        changeGiven: p.changeGiven,
+        reference: p.reference,
+        createdById: userId,
+        clientRequestId: i === 0 ? (dto.requestId ?? null) : null,
+      }));
+      if (giftCardApplied > 0) {
+        paymentRows.push({
+          method: 'GIFT_CARD' as never,
+          amount: giftCardApplied,
+          tendered: null,
+          changeGiven: null,
+          reference: dto.giftCardCode,
+          createdById: userId,
+          clientRequestId:
+            paymentRows.length === 0 ? (dto.requestId ?? null) : null,
+        });
+      }
+
+      // The bill's figures are fixed by the first payment, whether or not
+      // it settles the bill.
+      const lockedFigures = locked
+        ? {}
+        : {
+            ...(effectiveCustomerId && !order.customerId
+              ? { customerId: effectiveCustomerId }
+              : {}),
+            discountAmount: bill.discountAmount,
+            discountType: entry?.type ?? null,
+            discountValue: entry?.value ?? null,
+            discountReason: entry
+              ? (dto.discountReason?.trim() ?? null)
+              : null,
+            taxAmount: bill.taxAmount,
+            couponCode: auto.couponCode ?? null,
+            promotionName: auto.promotionName ?? null,
+            loyaltyPointsRedeemed: actualPointsRedeemed,
+            loyaltyDiscountAmount,
+            tipAmount: bill.tipAmount,
+            totalAmount: bill.totalDue,
+          };
+
+      if (!settlement.fullyPaid) {
         await tx.order.update({
           where: { id: orderId, status: 'OPEN' },
-          data: {
-            ...lockedFigures,
-            status: 'PAID',
-            billedAt: new Date(),
-            payments: { create: paymentRows },
-          },
+          data: { ...lockedFigures, payments: { create: paymentRows } },
         });
-        // Spain VERI*FACTU: the sale's fiscal record is written in this same transaction, so a sale
-        // is never paid without it (and a failure to produce it rolls the payment back).
-        await this.verifactu.recordPaidOrder(tx, orderId);
+        return;
+      }
+
+      // Stock moves exactly once, in this same transaction as the
+      // OPEN->PAID update below (a losing concurrent checkout rolls its
+      // deduction back). Shortages never block the sale; unmapped tracked
+      // items are reported after commit instead of being skipped silently.
+      const deduction = await this.inventory.deductForOrder(
+        tx,
+        branchId,
+        userId,
+        orderId,
+        order.items.map((item) => ({
+          menuItemId: item.menuItemId,
+          quantity: item.quantity,
+        })),
+      );
+      stockSkipped = deduction.skipped;
+
+      await this.releaseTableIfIdle(tx, order.tableId, orderId);
+
+      // Loyalty earn on net spend (excluding tip), only once the sale is
+      // actually paid — an atomic increment (race-free by construction, no
+      // read-then-write window) rather than a computed `set`.
+      if (effectiveCustomerId) {
+        const netSpend = round2(
+          bill.subtotal - bill.discountAmount - loyaltyDiscountAmount,
+        );
+        const pointsEarned = Math.floor(netSpend / loyaltyEarnPerCurrency);
+        if (pointsEarned > 0) {
+          await tx.customer.update({
+            where: { id: effectiveCustomerId },
+            data: { loyaltyPoints: { increment: pointsEarned } },
+          });
+          await this.referrals.recordOrderPoints(tx, {
+            branchId,
+            customerId: effectiveCustomerId,
+            orderId,
+            earned: pointsEarned,
+            redeemed: 0,
+          });
+        }
+        // First paid purchase of a referred customer: pays both sides, once.
+        await this.referrals.onOrderPaid(tx, {
+          id: orderId,
+          branchId,
+          customerId: effectiveCustomerId,
+          totalAmount: bill.totalDue,
+          foodValue: bill.subtotal,
+        });
+      }
+
+      // `status: 'OPEN'` in the where clause is the actual concurrency
+      // guard: the initial status check above ran outside this
+      // transaction, so two simultaneous checkout requests for the same
+      // order could otherwise both pass it and both reach here, producing
+      // two payment rows, a double inventory deduction and double loyalty
+      // points. This update only succeeds if the row is still OPEN at
+      // commit time; Prisma throws P2025 (caught below) for the loser, and
+      // the whole transaction — including the gift card debit and loyalty
+      // changes already applied above — rolls back with it.
+      await tx.order.update({
+        where: { id: orderId, status: 'OPEN' },
+        data: {
+          ...lockedFigures,
+          status: 'PAID',
+          billedAt: new Date(),
+          payments: { create: paymentRows },
+        },
       });
+      // Spain VERI*FACTU: the sale's fiscal record is written in this same transaction, so a sale
+      // is never paid without it (and a failure to produce it rolls the payment back).
+      await this.verifactu.recordPaidOrder(tx, orderId);
+    };
+    try {
+      if (transaction) await writePayment(transaction.client);
+      else await this.prisma.$transaction(writePayment);
     } catch (err) {
+      if (transaction) throw err;
       if (err instanceof Prisma.PrismaClientKnownRequestError) {
         if (err.code === 'P2025') {
           throw new ConflictException(
@@ -1795,69 +2036,74 @@ export class OrdersService {
       throw err;
     }
 
-    const updated = await this.prisma.order.findUniqueOrThrow({
+    const updated = await client.order.findUniqueOrThrow({
       where: { id: orderId },
       include: { payments: true, table: true },
     });
 
-    if (stockSkipped.length > 0) {
-      this.logger.warn(
-        `Order ${updated.orderNumber}: no stock deducted for ${stockSkipped
-          .map((s) => `${s.name} (${s.reason})`)
-          .join(', ')}`,
-      );
-      await this.audit.record({
-        userId,
-        action: 'inventory.deduction_skipped',
-        entity: 'Order',
-        entityId: orderId,
-        metadata: { orderNumber: updated.orderNumber, items: stockSkipped },
-      });
-    }
-
-    await this.audit.record({
-      userId,
-      action: settlement.fullyPaid
-        ? 'order.paid'
-        : 'order.partial_payment_recorded',
-      entity: 'Order',
-      entityId: orderId,
-      metadata: {
-        orderNumber: updated.orderNumber,
-        amountDue: bill.totalDue,
-        paidNow: settlement.paidNow,
-        balanceAfter: settlement.balanceAfter,
-        changeDue: settlement.changeDue,
-        methods: settlement.payments.map((p) => `${p.method}:${p.amount}`),
-      },
-    });
-
-    this.realtime.emitToBranch(branchId, 'order.updated', {
-      id: updated.id,
-      ...(settlement.fullyPaid
-        ? { status: 'PAID' }
-        : { balanceDue: settlement.balanceAfter }),
-    });
-    if (settlement.fullyPaid) {
-      if (order.tableId) {
-        this.realtime.emitToBranch(branchId, 'table.updated', {
-          id: order.tableId,
+    const publish = async () => {
+      if (stockSkipped.length > 0) {
+        this.logger.warn(
+          `Order ${updated.orderNumber}: no stock deducted for ${stockSkipped
+            .map((s) => `${s.name} (${s.reason})`)
+            .join(', ')}`,
+        );
+        await this.audit.record({
+          userId,
+          action: 'inventory.deduction_skipped',
+          entity: 'Order',
+          entityId: orderId,
+          metadata: { orderNumber: updated.orderNumber, items: stockSkipped },
         });
       }
-      void this.webhooks.emitForBranch(branchId, 'order.paid', {
-        orderId: updated.id,
-        orderNumber: updated.orderNumber,
-        type: updated.type,
-        total: Number(updated.totalAmount),
-        tip: Number(updated.tipAmount),
-        discount: Number(updated.discountAmount),
-        couponCode: updated.couponCode,
-        payments: updated.payments.map((p) => ({
-          method: p.method,
-          amount: Number(p.amount),
-        })),
+
+      await this.audit.record({
+        userId,
+        action: settlement.fullyPaid
+          ? 'order.paid'
+          : 'order.partial_payment_recorded',
+        entity: 'Order',
+        entityId: orderId,
+        metadata: {
+          orderNumber: updated.orderNumber,
+          amountDue: bill.totalDue,
+          paidNow: settlement.paidNow,
+          balanceAfter: settlement.balanceAfter,
+          changeDue: settlement.changeDue,
+          methods: settlement.payments.map((p) => `${p.method}:${p.amount}`),
+        },
       });
-    }
+
+      this.realtime.emitToBranch(branchId, 'order.updated', {
+        id: updated.id,
+        ...(settlement.fullyPaid
+          ? { status: 'PAID' }
+          : { balanceDue: settlement.balanceAfter }),
+      });
+      if (settlement.fullyPaid) {
+        if (order.tableId) {
+          this.realtime.emitToBranch(branchId, 'table.updated', {
+            id: order.tableId,
+          });
+        }
+        void this.webhooks.emitForBranch(branchId, 'order.paid', {
+          orderId: updated.id,
+          orderNumber: updated.orderNumber,
+          type: updated.type,
+          total: Number(updated.totalAmount),
+          tip: Number(updated.tipAmount),
+          discount: Number(updated.discountAmount),
+          couponCode: updated.couponCode,
+          payments: updated.payments.map((p) => ({
+            method: p.method,
+            amount: Number(p.amount),
+          })),
+        });
+      }
+    };
+    if (transaction) transaction.afterCommit.push(publish);
+    else await publish();
+
     return {
       ...updated,
       settlement: {
@@ -2315,6 +2561,7 @@ export class OrdersService {
     orderId: string,
     branchId: string,
     orderItems: { id: string; menuItemId: string }[],
+    afterCommit?: OrderTransaction['afterCommit'],
   ) {
     const stationLookup = await tx.menuItem.findMany({
       where: { id: { in: orderItems.map((i) => i.menuItemId) } },
@@ -2345,10 +2592,12 @@ export class OrdersService {
           items: { create: items.map((item) => ({ orderItemId: item.id })) },
         },
       });
-      this.realtime.emitToBranch(branchId, 'kot.created', {
+      const publish = () => this.realtime.emitToBranch(branchId, 'kot.created', {
         id: kot.id,
         stationId,
       });
+      if (afterCommit) afterCommit.push(async () => { publish(); });
+      else publish();
     }
   }
 

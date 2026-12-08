@@ -107,6 +107,59 @@ export const createOrderSchema = z.object({
 });
 export type CreateOrderDto = z.infer<typeof createOrderSchema>;
 
+export const quickServiceHoldRefSchema = z.object({
+  id: z.string().uuid(),
+  revision: z.number().int().positive(),
+});
+export type QuickServiceHoldRef = z.infer<typeof quickServiceHoldRefSchema>;
+
+export const quickServiceCartSchema = createOrderSchema
+  .pick({ customerId: true })
+  .extend({
+    type: z.enum(["DINE_IN", "TAKEAWAY"]),
+    items: z.array(cartItemSchema.extend({
+      kitchenNote: z.string().trim().max(300).optional(),
+    })).min(1),
+    hold: quickServiceHoldRefSchema.optional(),
+  });
+export type QuickServiceCartDto = z.infer<typeof quickServiceCartSchema>;
+
+export const saveQuickServiceHoldSchema = quickServiceCartSchema.omit({ hold: true }).extend({
+  id: z.string().uuid(),
+  saveId: z.string().uuid(),
+  revision: z.number().int().nonnegative(),
+  label: z.string().trim().max(60).optional(),
+});
+export type SaveQuickServiceHoldDto = z.infer<typeof saveQuickServiceHoldSchema>;
+
+export const quickServiceSubmitSchema = quickServiceCartSchema.extend({
+  requestId: z.string().uuid(),
+});
+export type QuickServiceSubmitDto = z.infer<typeof quickServiceSubmitSchema>;
+
+export const quickServiceCheckoutSchema = quickServiceSubmitSchema.extend({
+  totalDue: z.number().nonnegative(),
+  method: z.enum(["CASH", "CARD", "UPI"]),
+  cashReceived: z.number().nonnegative().optional(),
+  reference: z.string().trim().max(200).optional(),
+});
+export type QuickServiceCheckoutDto = z.infer<typeof quickServiceCheckoutSchema>;
+
+export const quickServiceHeldLinesSchema = z.array(cartItemSchema.extend({
+  name: z.string(),
+  unitPrice: z.number(),
+  modifierLabel: z.string(),
+}));
+export type QuickServiceHeldLine = z.infer<typeof quickServiceHeldLinesSchema>[number];
+
+export interface QuickServiceHoldSummary extends QuickServiceHoldRef {
+  label: string | null;
+  type: QuickServiceCartDto["type"];
+  updatedAt: string;
+  itemCount: number;
+  subtotal: number;
+}
+
 export const addOrderItemsSchema = z.object({
   items: z.array(cartItemSchema).min(1),
 });

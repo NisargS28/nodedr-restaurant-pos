@@ -182,6 +182,7 @@ model Branch {
   modifierGroups  ModifierGroup[]
   stations        KitchenStation[]
   orders          Order[]
+  quickServiceHolds QuickServiceHold[]
   customers       Customer[]
   reservations    Reservation[]
   waitlistEntries WaitlistEntry[]
@@ -1230,6 +1231,24 @@ model MenuItemModifierGroup {
 // Customers (minimal Phase 1 shape — full CRM lands Phase 3)
 // ---------------------------------------------------------------------------
 
+model QuickServiceHold {
+  id         String    @db.Uuid
+  branchId   String
+  branch     Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  type       OrderType
+  label      String?
+  lines      Json
+  revision   Int       @default(1)
+  saveId     String    @db.Uuid
+  updatedAt  DateTime  @updatedAt
+
+  @@id([branchId, id])
+  @@index([branchId, updatedAt])
+  @@map("quick_service_holds")
+}
+
 model Customer {
   id       String @id @default(cuid())
   branchId String
@@ -1253,6 +1272,7 @@ model Customer {
 
   createdAt        DateTime          @default(now())
   orders           Order[]
+  quickServiceHolds QuickServiceHold[]
   giftCards        GiftCard[]
   addresses        CustomerAddress[]
   referralsMade    Referral[]        @relation("ReferralReferrer")

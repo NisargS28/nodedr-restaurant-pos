@@ -66,6 +66,7 @@ export function CheckoutPanel({
   onDone,
   onBack = onDone,
   completedActionLabel = "New order",
+  paidCheckout,
 }: {
   order: CreatedOrder;
   branchId: string | null;
@@ -73,6 +74,7 @@ export function CheckoutPanel({
   onDone: () => void;
   onBack?: () => void;
   completedActionLabel?: string;
+  paidCheckout?: CheckoutResult;
 }) {
   // The order passed in is a snapshot from when it was sent; the live copy
   // carries edits (removed lines, new totals), payments already taken, the
@@ -140,7 +142,8 @@ export function CheckoutPanel({
         },
       },
     );
-  const [completed, setCompleted] = useState<CheckoutResult | null>(null);
+  const [recorded, setCompleted] = useState<CheckoutResult | null>(null);
+  const completed = paidCheckout ?? recorded;
   const { data: settings } = useDisplaySettings(branchId);
 
   // What the guest has typed in, as numbers. Once a payment has been taken the
@@ -304,7 +307,7 @@ export function CheckoutPanel({
   if (completed) {
     const { settlement } = completed;
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+      <div className="flex h-full flex-col items-center justify-safe-center gap-3 overflow-y-auto text-center">
         <StatusNote note={note} onClear={clearNote} className="w-full text-left" />
         <CheckCircle2 className="h-10 w-10 text-success" />
         <p className="text-lg font-semibold text-foreground">
@@ -313,6 +316,20 @@ export function CheckoutPanel({
         <p className="text-2xl font-semibold tabular-nums text-foreground">
           {formatCurrency(completed.totalAmount)}
         </p>
+        {paidCheckout && (
+          <dl className="w-full max-w-xs space-y-2 rounded-lg border border-border p-3 text-sm">
+            {completed.payments?.map((payment, index) => (
+              <div key={index} className="flex justify-between gap-2">
+                <dt>{({ CASH: "Cash received", CARD: "Card recorded", UPI: "UPI recorded" } as Record<string, string>)[payment.method] ?? payment.method}</dt>
+                <dd className="tabular-nums">{formatCurrency(payment.tendered ?? payment.amount)}</dd>
+              </div>
+            ))}
+            <div className="flex justify-between gap-2">
+              <dt>Remaining balance</dt>
+              <dd className="tabular-nums">{formatCurrency(settlement.balanceDue)}</dd>
+            </div>
+          </dl>
+        )}
         {settlement.changeDue > 0 && (
           <p className="rounded-lg bg-success/10 px-4 py-2 text-lg font-semibold tabular-nums text-success">
             Change due {formatCurrency(settlement.changeDue)}
@@ -345,6 +362,11 @@ export function CheckoutPanel({
           >
             {printUsb.isPending ? "Printing…" : phone ? "Bluetooth receipt" : "Thermal receipt"}
           </Button>
+          {paidCheckout && (
+            <Button variant="outline" className="h-11" onClick={() => branchId && openKotPrint(completed.id, branchId)}>
+              Print KOT
+            </Button>
+          )}
           <Button className="h-11" onClick={onDone}>{completedActionLabel}</Button>
         </div>
       </div>

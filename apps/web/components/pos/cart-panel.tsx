@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { Minus, Plus, ShoppingCart, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -47,6 +48,7 @@ export function CartPanel({
   scheduledFor,
   onScheduledForChange,
   branchId = null,
+  quickService,
 }: {
   lines: CartLine[];
   orderType: PosOrderType;
@@ -73,6 +75,12 @@ export function CartPanel({
   onScheduledForChange: (v: string) => void;
   /** Used to look up a returning customer's saved addresses by phone. */
   branchId?: string | null;
+  quickService?: {
+    holdControls: ReactNode;
+    customer: ReactNode;
+    payment: ReactNode;
+    onEditLine: (line: CartLine) => void;
+  };
 }) {
   const subtotal = subtotalOf(lines.map((l) => l.unitPrice * l.quantity));
   const deliveryReady =
@@ -89,15 +97,17 @@ export function CartPanel({
             Takeaway
           </TabsTrigger>
           <TabsTrigger value="DINE_IN" className="flex-1">
-            Dine-in
+            {quickService ? "Eat-in" : "Dine-in"}
           </TabsTrigger>
-          <TabsTrigger value="DELIVERY" className="flex-1">
-            Delivery
-          </TabsTrigger>
+          {!quickService && (
+            <TabsTrigger value="DELIVERY" className="flex-1">Delivery</TabsTrigger>
+          )}
         </TabsList>
       </Tabs>
 
-      {orderType === "DINE_IN" && (
+      {quickService?.holdControls}
+      {quickService?.customer}
+      {!quickService && orderType === "DINE_IN" && (
         <Select value={tableId} onValueChange={(v) => onTableChange(v ?? "")}>
           <SelectTrigger className="w-full">
             <SelectValue placeholder="Select table">
@@ -147,7 +157,7 @@ export function CartPanel({
         </div>
       )}
 
-      {orderType !== "DINE_IN" && (
+      {!quickService && orderType !== "DINE_IN" && (
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">
           Schedule for later (optional)
           <Input
@@ -213,7 +223,16 @@ export function CartPanel({
             {lines.map((line) => (
               <div key={line.key} className="flex items-start justify-between gap-3 py-3">
                 <div className="flex-1">
-                  <p className="text-sm font-medium text-foreground">{line.name}</p>
+                  {quickService ? (
+                    <button
+                      type="button"
+                      className="text-left text-sm font-medium underline decoration-muted-foreground underline-offset-4"
+                      onClick={() => quickService.onEditLine(line)}
+                    >
+                      {line.name}
+                    </button>
+                  ) : <p className="text-sm font-medium text-foreground">{line.name}</p>}
+                  {line.kitchenNote && <p className="break-words text-xs text-muted-foreground">{line.kitchenNote}</p>}
                   {line.modifierLabel && (
                     <p className="text-xs text-muted-foreground">{line.modifierLabel}</p>
                   )}
@@ -256,18 +275,18 @@ export function CartPanel({
 
       <div className="flex flex-col gap-3 border-t border-border pt-4">
         <div className="flex items-center justify-between text-sm">
-          <span className="text-muted-foreground">Subtotal (incl. tax)</span>
+          <span className="text-muted-foreground">{quickService ? "Cart subtotal" : "Subtotal (incl. tax)"}</span>
           <span className="font-semibold tabular-nums text-foreground">
             {formatCurrency(subtotal)}
           </span>
         </div>
-        <Button className="h-11" disabled={!canSubmit} onClick={onSubmit}>
+        {quickService ? quickService.payment : <Button className="h-11" disabled={!canSubmit} onClick={onSubmit}>
           {isSubmitting
             ? "Sending to kitchen…"
             : existingOrderNumber
               ? "Add to order & send to kitchen"
               : "Send to kitchen"}
-        </Button>
+        </Button>}
       </div>
     </div>
   );

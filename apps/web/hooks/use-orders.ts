@@ -5,6 +5,7 @@ import type {
   CheckoutDto,
   CreateOrderDto,
   KotStatusDto,
+  QuickServiceSubmitDto,
   RefundDto,
   UpdateOrderDto,
 } from "@nodedr-restaurant/types";
@@ -48,6 +49,19 @@ export function useCreateOrder(branchId: string | null) {
       queryClient.invalidateQueries({ queryKey: ["orders"] });
       queryClient.invalidateQueries({ queryKey: ["floors", branchId] });
       queryClient.invalidateQueries({ queryKey: ["dashboard", "summary", branchId] });
+    },
+  });
+}
+
+export function useSendQuickServiceOrder(branchId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (dto: QuickServiceSubmitDto) =>
+      api.post<CreatedOrder>(`/orders/quick-service/send?branchId=${branchId}`, dto),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["kds"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard", "summary", branchId] });
     },
   });
 }

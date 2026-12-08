@@ -68,7 +68,8 @@ RUN apk add --no-cache curl \
 # node_modules/.pnpm store, and flattening the tree breaks them silently
 # (npx then can't find the local `prisma` binary and falls back to fetching
 # an arbitrary "latest" version from the registry at container start).
-FROM node:22-alpine AS runtime
+# Alpine 3.22 still packages the PostgreSQL 16 client required for backups.
+FROM node:22-alpine3.22 AS runtime
 # eudev-libs (libudev.so, used by `usb`'s libusb backend for device
 # enumeration) and libstdc++ (the addon is a C++ build) are the only
 # runtime-side additions for direct-USB printing — libusb itself is
